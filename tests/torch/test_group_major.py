@@ -1,5 +1,7 @@
 """Tests for group-major UDCTPlan execution, scale slicing, and batch_chunk_bytes."""
 
+# mypy: disable-error-code="untyped-decorator"
+
 from __future__ import annotations
 
 import pytest
@@ -34,7 +36,11 @@ def test_group_major_matches_flat(
     ).to(device)
     plan = udct._get_plan()  # pylint: disable=protected-access
     gen = torch.Generator(device="cpu").manual_seed(0)
-    in_dtype = torch.promote_types(dtype, torch.complex64) if transform_kind == "complex" else dtype
+    in_dtype = (
+        torch.promote_types(dtype, torch.complex64)
+        if transform_kind == "complex"
+        else dtype
+    )
     x = torch.randn(*batch_shape, *shape, generator=gen, dtype=in_dtype).to(device)
 
     ref_groups = plan.forward_groups(x)
@@ -69,9 +75,7 @@ def test_forward_group_major_scales() -> None:
     group_scales: list[set[int]] = []
     entry_idx = 0
     for g in plan.groups:
-        group_scales.append(
-            {plan.layout[entry_idx + k][0] for k in range(g.count)}
-        )
+        group_scales.append({plan.layout[entry_idx + k][0] for k in range(g.count)})
         entry_idx += g.count
 
     # Single scale (contiguous slice of groups)
@@ -84,9 +88,7 @@ def test_forward_group_major_scales() -> None:
 
     # Non-contiguous scales
     s02 = plan.forward_group_major(x, scales=[0, 2])
-    expected_s02 = [
-        full[i] for i, gs in enumerate(group_scales) if 0 in gs or 2 in gs
-    ]
+    expected_s02 = [full[i] for i, gs in enumerate(group_scales) if 0 in gs or 2 in gs]
     assert len(s02) == len(expected_s02)
     for got, ref in zip(s02, expected_s02, strict=True):
         assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
@@ -203,5 +205,6 @@ def test_udct_default_nested_autograd(transform_kind: str, dtype: torch.dtype) -
 
     atol = 1e-4 if dtype == torch.float32 else 1e-11
     assert torch.allclose(recon, recon_ref, atol=atol, rtol=atol)
-    assert x.grad is not None and x_ref.grad is not None
+    assert x.grad is not None
+    assert x_ref.grad is not None
     assert torch.allclose(x.grad, x_ref.grad, atol=atol, rtol=atol)

@@ -173,9 +173,7 @@ class UDCTPlan:
     _scratch: threading.local = field(
         default_factory=threading.local, repr=False, compare=False
     )
-    _gm_meta: _GroupMajorMeta | None = field(
-        default=None, repr=False, compare=False
-    )
+    _gm_meta: _GroupMajorMeta | None = field(default=None, repr=False, compare=False)
 
     # ------------------------------------------------------------------ build
     @classmethod
@@ -345,9 +343,9 @@ class UDCTPlan:
             )
             col_grp[g.offset : g.stop] = gi
             group_lens.append(glen)
-            scales_in_group = sorted(
-                {self.layout[entry_idx + k][0] for k in range(g.count)}
-            )
+            scales_in_group = sorted({
+                self.layout[entry_idx + k][0] for k in range(g.count)
+            })
             group_scales.append(tuple(scales_in_group))
             entry_idx += g.count
         bwd_col = self.bwd_map.col.to(torch.int64)
@@ -622,7 +620,9 @@ class UDCTPlan:
             selected: list[int] = []
             entry_idx = 0
             for gi, g in enumerate(self.groups):
-                if any(self.layout[entry_idx + k][0] in scale_set for k in range(g.count)):
+                if any(
+                    self.layout[entry_idx + k][0] in scale_set for k in range(g.count)
+                ):
                     selected.append(gi)
                 entry_idx += g.count
             return [all_groups[gi] for gi in selected]
@@ -720,7 +720,10 @@ class UDCTPlan:
         # Intentionally omit ``out=`` on both group FFTs and full inverse FFT
         # to avoid spurious ``aten::mul`` kernels in PyTorch 2.x cuFFT.
         specs = [
-            torch.fft.fftn(g.reshape(rows, g.shape[-self.ndim - 1], *g.shape[-self.ndim :]), dim=dims)  # pylint: disable=not-callable
+            torch.fft.fftn(
+                g.reshape(rows, g.shape[-self.ndim - 1], *g.shape[-self.ndim :]),
+                dim=dims,
+            )  # pylint: disable=not-callable
             for g in groups
         ]
         folded = self.bwd_map.apply_from_groups(

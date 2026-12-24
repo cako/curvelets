@@ -203,7 +203,7 @@ def get_csr_fold_bwd_groups_kernel(num_groups: int) -> Any:
     ``s{G-1}_ptr``) so there is zero host-to-device pointer-table copy and the
     kernel is safe inside ``torch.cuda.CUDAGraph``.
     """
-    if not isinstance(num_groups, int) or num_groups < 1:
+    if num_groups < 1:
         msg = f"num_groups must be a positive int, got {num_groups!r}"
         raise ValueError(msg)
     if num_groups > MAX_DIRECT_GROUP_PTRS:
