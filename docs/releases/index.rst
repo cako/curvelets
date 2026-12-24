@@ -13,6 +13,9 @@ What changed in each version of **Curvelets**. The newest version is first. Each
    * - Version
      - Date
      - Highlights
+   * - :doc:`1.5 <v1_5>`
+     - 2026-12-23
+     - Default contiguous group-major CUDA/Triton fast path (1.41×–2.35× faster ``forward + backward``, bit-exact), subset-of-scales forward slicing, and configurable ``batch_chunk_bytes``.
    * - :doc:`1.4 <v1_4>`
      - 2026-11-25
      - Standalone C++20 (``libtorch``) ``UDCT`` runtime with flat and structured coefficients, adjoint autograd, ``UDCT.save_plan``, CMake ``FetchContent``, and hardened plan/bounds validation.
@@ -36,6 +39,7 @@ What changed in each version of **Curvelets**. The newest version is first. Each
    :maxdepth: 1
    :hidden:
 
+   v1_5
    v1_4
    v1_3
    v1_2

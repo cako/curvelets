@@ -1,0 +1,29 @@
+1.5
+===
+
+Released 2026-12-23. Faster CUDA execution for :class:`~curvelets.torch.UDCT` by making the contiguous group-major Triton fast path the default for nested transforms, adding optional subset-of-scales forward slicing, and exposing ``batch_chunk_bytes``.
+
+Group-major CUDA fast path
+--------------------------
+
+- Nested :meth:`~curvelets.torch.UDCT.forward` (``structured=True``) and :meth:`~curvelets.torch.UDCT.backward` now default to the contiguous group-major Triton fast path on CUDA, eliminating batch-major ``aten::copy_`` round-trips and redundant ``aten::mul`` kernels triggered by passing ``out=`` to cuFFT in PyTorch 2.x.
+- Added ``UDCTPlan.forward_group_major(image, scales=None)``, ``UDCTPlan.backward_group_major(groups)``, ``UDCTPlan.nest_groups``, ``UDCTPlan.pack_groups``, and ``UDCTPlan.supports_group_major`` with bit-exact parity (``0.00e+00`` max error on RTX 4090) against the flat transform for 2D/3D, ``real``/``complex``, and ``float32``/``float64`` inputs.
+- Added cached, CUDA-graph-safe multi-pointer backward Triton kernels (``get_csr_fold_bwd_groups_kernel``) supporting arbitrary group counts up to ``MAX_DIRECT_GROUP_PTRS = 32`` with clean fallback for non-Triton devices, ``torch.compile``, ``torch.vmap``, and larger group counts.
+- Added adjoint autograd wrappers ``ForwardGroupsWithAdjoint`` and ``BackwardGroupsWithAdjoint`` so default nested transforms support backpropagation automatically.
+- Measured on an NVIDIA GeForce RTX 4090 (PyTorch 2.9.1+cu128, CUDA 12.8, Triton 3.5.1), ``forward + backward`` GPU time improved by **1.41×–2.35×** across 2D ``(744, 288)``, 2D ``(1024, 1024)``, and 3D ``(64, 64, 64)`` configs at ``B in {1, 4, 8}`` (e.g. ``(744, 288)`` ``B=8``: ``1.020 ms → 0.435 ms``; ``(64, 64, 64)`` ``B=4``: ``0.828 ms → 0.357 ms``).
+
+Subset-of-scales forward transform
+----------------------------------
+
+- Added optional ``scales: Sequence[int] | None`` filtering to ``UDCTPlan.forward_group_major``: when the requested scales map to a contiguous range of groups, only those CSR rows and group inverse FFTs run (**4.47×–10.70× faster** for ``scales=[1]`` on RTX 4090).
+
+Batch chunking configuration & docs
+-----------------------------------
+
+- Exposed ``batch_chunk_bytes: int | Literal["auto"] | None = "auto"`` on :class:`~curvelets.torch.UDCT` (default behavior unchanged).
+- Documented the default group-major fast path, ``scales`` slicing, and passing ``batch_chunk_bytes=None`` on small-L2 GPUs (e.g. RTX 3060, A10G, A40) in :ref:`torch-performance`.
+
+Project
+-------
+
+- Ignored PyTorch 2.9 TorchDynamo's internal ``DeprecationWarning`` when tracing ``torch.autograd.Function.apply`` in the pytest configuration.
