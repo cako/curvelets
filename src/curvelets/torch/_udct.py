@@ -15,6 +15,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from ._autograd import BackwardGroupsWithAdjoint, ForwardGroupsWithAdjoint
 from ._cuda_graphs import CudaGraphCache, CudaGraphsMixin, _may_need_grad
 from ._dtypes import check_dtype, resolve_dtype
 from ._monogenic import (
@@ -214,6 +215,7 @@ class UDCT(CudaGraphsMixin, nn.Module):  # type: ignore[misc]
         transform_kind: Literal["real", "complex", "monogenic"] = "real",
         dtype: torch.dtype | None = None,
         cuda_graphs: bool = False,
+        batch_chunk_bytes: int | Literal["auto"] | None = "auto",
     ) -> None:
         super().__init__()
         dtype = resolve_dtype(dtype)
@@ -262,6 +264,7 @@ class UDCT(CudaGraphsMixin, nn.Module):  # type: ignore[misc]
         self._plan: UDCTPlan | None = None
         # Captured CUDA graphs of the plan's flat transforms (cuda_graphs=True).
         self._cuda_graphs = cuda_graphs
+        self._batch_chunk_bytes = batch_chunk_bytes
         self._graphs = CudaGraphCache()
         # Monogenic coefficient layout and Riesz filters, built on first use.
         self._monogenic_layout: MonogenicLayout | None = None
@@ -898,10 +901,17 @@ class UDCT(CudaGraphsMixin, nn.Module):  # type: ignore[misc]
             return self._forward_flat(image)
         if self._transform_kind == "monogenic":
             return self._struct_monogenic(self._forward_monogenic_flat(image))
-        if self._cuda_graphs or _may_need_grad(image):
-            # Views into the flat coefficients; gradients through the adjoint.
+        if self._cuda_graphs:
+            # Views into the flat coefficients; replayed from cached CUDA graphs.
             return self._get_plan().unflatten(self._forward_flat(image))
-        return self._get_plan().forward_nested(image)
+        plan = self._get_plan()
+        if plan.supports_group_major(image):
+            if _may_need_grad(image):
+                return plan.nest_groups(ForwardGroupsWithAdjoint.apply(image, self))
+            return plan.nest_groups(plan.forward_group_major(image))
+        if _may_need_grad(image):
+            return plan.unflatten(self._forward_flat(image))
+        return plan.forward_nested(image)
 
     def _check_input(self, image: torch.Tensor) -> None:
         """Validate the shape, kind and precision of a forward-transform input."""
@@ -985,6 +995,8 @@ class UDCT(CudaGraphsMixin, nn.Module):  # type: ignore[misc]
                 self._decimation_ratios_cpu,
                 complex_mode=self._transform_kind == "complex",
             )
+            if self._batch_chunk_bytes != "auto":
+                plan.batch_chunk_bytes = self._batch_chunk_bytes
         return plan
 
     def forward_vect(self, image: torch.Tensor) -> torch.Tensor:
@@ -1103,6 +1115,14 @@ class UDCT(CudaGraphsMixin, nn.Module):  # type: ignore[misc]
             check_dtype(flat, self.dtype, "coefficients")
             return self._backward_monogenic_flat(flat)
         plan = self._get_plan()
+        if not self._cuda_graphs and plan.supports_group_major():
+            groups = plan.pack_groups(coefficients)
+            for g in groups:
+                check_dtype(g, self.dtype, "coefficients")
+            if plan.supports_group_major(*groups):
+                if any(_may_need_grad(g) for g in groups):
+                    return BackwardGroupsWithAdjoint.apply(self, *groups)
+                return plan.backward_group_major(groups)
         # Checked after flattening, so mixed-precision wedges are caught too.
         flat = plan.flatten(coefficients)
         check_dtype(flat, self.dtype, "coefficients")

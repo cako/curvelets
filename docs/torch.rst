@@ -127,6 +127,13 @@ Performance tips
 * **Batch your inputs.** Pass a ``(batch, *shape)`` tensor rather than looping over images in Python (see `Batching`_).
 * **Use float32 unless you need float64.** It is the default, and is much faster on most GPUs.
 * **Avoid synchronizing in your own loop.** The transform itself never waits on the GPU; calls such as ``.item()`` or ``.cpu()`` between transforms do, and leave the GPU idle.
+* **Nested coefficients use the group-major fast path by default on CUDA with Triton.** Calling ``transform.forward(x)`` and ``transform.backward(coeffs)`` keeps each equal-shape wedge group contiguous, avoiding batch-major ``aten::copy_`` and redundant ``aten::mul`` kernels in cuFFT (with autograd support via adjoints). For single-scale or subset-of-scales analysis without running the full transform, call ``transform._get_plan().forward_group_major(x, scales=[1])``.
+* **Tune ``batch_chunk_bytes`` on small-L2 GPUs.** By default (``batch_chunk_bytes="auto"``), GPU batches whose per-row working set exceeds the device's L2 cache size run one row at a time (``step=1``). On GPUs with smaller L2 caches (e.g. RTX 3060, A10G, or A40), that can serialize batched workloads and under-utilize SMs. Pass ``batch_chunk_bytes=None`` to run the whole batch at once, or pass an explicit byte budget to tune the trade-off:
+
+  .. code-block:: python
+
+      transform = UDCT(shape=(744, 288), num_scales=4, batch_chunk_bytes=None).to("cuda")
+
 * ``torch.compile`` and :func:`torch.vmap` work with the transform.
 
 Saving a built transform

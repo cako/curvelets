@@ -52,7 +52,7 @@ from __future__ import annotations
 # pylint: disable=duplicate-code
 import math
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -62,6 +62,7 @@ import torch
 from ._foldmap import CsrFold, ScatterFold, _functorch_wrapped, _index_dtype
 from ._periodized_fft import _ravel_multi_index, _unravel_index
 from ._sparse_window import SparseWindow
+from ._triton_fold import triton_device
 from ._utils import ParamUDCT
 from .typing import UDCTCoefficients, UDCTWindows
 
@@ -124,6 +125,19 @@ class _CpuChunk:
     bwd: tuple[ScatterFold, ...]  # this chunk's spectra -> spectrum (plain, conj)
 
 
+@dataclass(frozen=True)
+class _GroupMajorMeta:
+    """Lazily built index tables for group-major Triton forward/backward."""
+
+    t_goff: torch.Tensor
+    t_glen: torch.Tensor
+    t_loc: torch.Tensor
+    bwd_col_grp: torch.Tensor
+    bwd_col_loc: torch.Tensor
+    group_lens: tuple[int, ...]
+    group_scales: tuple[tuple[int, ...], ...]
+
+
 @dataclass
 class UDCTPlan:
     """
@@ -158,6 +172,9 @@ class UDCTPlan:
     # because every page is faulted in again; GPU memory is recycled by PyTorch.
     _scratch: threading.local = field(
         default_factory=threading.local, repr=False, compare=False
+    )
+    _gm_meta: _GroupMajorMeta | None = field(
+        default=None, repr=False, compare=False
     )
 
     # ------------------------------------------------------------------ build
@@ -295,11 +312,75 @@ class UDCTPlan:
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         del state["_scratch"]
+        state["_gm_meta"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._scratch = threading.local()
+        self._gm_meta = None
+
+    def _get_gm_meta(self) -> _GroupMajorMeta:
+        """Build and cache group-major index tables on the plan's device."""
+        meta = self._gm_meta
+        if meta is not None:
+            return meta
+        if not isinstance(self.fwd_map, CsrFold) or self.bwd_map is None:
+            msg = "group-major Triton metadata requires a CSR plan"
+            raise RuntimeError(msg)
+        device = self.fwd_map.row_ptr.device
+        t_goff = torch.empty(self.ncoef, device=device, dtype=torch.int32)
+        t_glen = torch.empty(self.ncoef, device=device, dtype=torch.int32)
+        t_loc = torch.empty(self.ncoef, device=device, dtype=torch.int32)
+        col_grp = torch.empty(self.ncoef, device=device, dtype=torch.int32)
+        group_lens: list[int] = []
+        group_scales: list[tuple[int, ...]] = []
+        entry_idx = 0
+        for gi, g in enumerate(self.groups):
+            glen = g.stop - g.offset
+            t_goff[g.offset : g.stop] = g.offset
+            t_glen[g.offset : g.stop] = glen
+            t_loc[g.offset : g.stop] = torch.arange(
+                glen, device=device, dtype=torch.int32
+            )
+            col_grp[g.offset : g.stop] = gi
+            group_lens.append(glen)
+            scales_in_group = sorted(
+                {self.layout[entry_idx + k][0] for k in range(g.count)}
+            )
+            group_scales.append(tuple(scales_in_group))
+            entry_idx += g.count
+        bwd_col = self.bwd_map.col.to(torch.int64)
+        meta = _GroupMajorMeta(
+            t_goff=t_goff,
+            t_glen=t_glen,
+            t_loc=t_loc,
+            bwd_col_grp=col_grp[bwd_col].contiguous(),
+            bwd_col_loc=t_loc[bwd_col].contiguous(),
+            group_lens=tuple(group_lens),
+            group_scales=tuple(group_scales),
+        )
+        self._gm_meta = meta
+        return meta
+
+    def _group_indices_for_scales(self, scales: Sequence[int]) -> list[int]:
+        """Return sorted group indices containing any of the requested scales."""
+        num_scales = len(self.num_directions)
+        if not scales:
+            msg = "scales must be non-empty"
+            raise ValueError(msg)
+        scale_set: set[int] = set()
+        for s in scales:
+            if s < 0 or s >= num_scales:
+                msg = f"scale {s} out of range [0, {num_scales})"
+                raise ValueError(msg)
+            scale_set.add(s)
+        meta = self._get_gm_meta()
+        return [
+            gi
+            for gi, gs in enumerate(meta.group_scales)
+            if any(s in scale_set for s in gs)
+        ]
 
     # ---------------------------------------------------------------- helpers
     @property
@@ -476,6 +557,210 @@ class UDCTPlan:
             for g in self.groups
         ]
 
+    def supports_group_major(self, *tensors: torch.Tensor) -> bool:
+        """Whether the group-major Triton fast path is safe for ``tensors``."""
+        if (
+            not isinstance(self.fwd_map, CsrFold)
+            or self.bwd_map is None
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        return all(
+            triton_device(t.device) and not _functorch_wrapped(t) for t in tensors
+        )
+
+    def forward_group_major(
+        self,
+        image: torch.Tensor,
+        *,
+        scales: Sequence[int] | None = None,
+    ) -> list[torch.Tensor]:
+        """
+        Forward transform returning contiguous group-major tensors.
+
+        Unlike :meth:`forward_groups` (which returns views of one batch-major
+        ``(*batch, ncoef)`` buffer), each returned tensor is contiguous with
+        shape ``(*batch, g.count, *g.shape)``. On CUDA with Triton, the forward
+        CSR fold writes directly into group-major memory and each group inverse
+        FFT runs without ``out=``, avoiding ``aten::copy_`` and ``aten::mul``.
+
+        Parameters
+        ----------
+        image : torch.Tensor
+            Input of shape ``(*batch, *shape)``.
+        scales : Sequence[int], optional
+            If given, return only groups containing any of the requested scales.
+            When those groups form a contiguous range, only their CSR rows and
+            group inverse FFTs are executed.
+
+        Returns
+        -------
+        list[torch.Tensor]
+            One contiguous tensor per selected group, in group order.
+        """
+        batch = image.shape[: image.ndim - self.ndim]
+        if (
+            image.numel() == 0
+            or not isinstance(self.fwd_map, CsrFold)
+            or self.bwd_map is None
+            or not triton_device(image.device)
+            or not _direct_ok(image)
+        ):
+            all_groups = [g.contiguous() for g in self.forward_groups(image)]
+            if scales is None:
+                return all_groups
+            num_scales = len(self.num_directions)
+            if not scales:
+                msg = "scales must be non-empty"
+                raise ValueError(msg)
+            scale_set = set()
+            for s in scales:
+                if s < 0 or s >= num_scales:
+                    msg = f"scale {s} out of range [0, {num_scales})"
+                    raise ValueError(msg)
+                scale_set.add(s)
+            selected: list[int] = []
+            entry_idx = 0
+            for gi, g in enumerate(self.groups):
+                if any(self.layout[entry_idx + k][0] in scale_set for k in range(g.count)):
+                    selected.append(gi)
+                entry_idx += g.count
+            return [all_groups[gi] for gi in selected]
+
+        meta = self._get_gm_meta()
+        images = image.reshape(-1, *self.shape)
+        rows = images.shape[0]
+        dims = self._dims()
+        spectrum = self._spectrum(images)
+
+        if scales is None:
+            group_indices = list(range(len(self.groups)))
+            slice_start = 0
+            slice_stop = self.ncoef
+        else:
+            group_indices = self._group_indices_for_scales(scales)
+            expected = list(range(group_indices[0], group_indices[-1] + 1))
+            if group_indices == expected:
+                slice_start = self.groups[group_indices[0]].offset
+                slice_stop = self.groups[group_indices[-1]].stop
+            else:
+                # Non-contiguous scales: compute full group-major and select.
+                slice_start = 0
+                slice_stop = self.ncoef
+
+        folded_gm = self.fwd_map.apply_group_major(
+            spectrum,
+            meta.t_goff,
+            meta.t_glen,
+            meta.t_loc,
+            slice_start=slice_start,
+            slice_stop=slice_stop,
+        )
+        # Note: intentionally omit ``out=`` so PyTorch 2.x cuFFT does not emit
+        # a redundant elementwise ``aten::mul`` kernel.
+        results: list[torch.Tensor] = []
+        for gi in group_indices:
+            g = self.groups[gi]
+            local_start = g.offset - slice_start
+            local_stop = g.stop - slice_start
+            chunk = folded_gm[rows * local_start : rows * local_stop].view(
+                rows, g.count, *g.shape
+            )
+            results.append(
+                _IFFTN_UNNORMALIZED(chunk, dim=dims).reshape(*batch, g.count, *g.shape)
+            )
+        return results
+
+    def backward_group_major(self, groups: Sequence[torch.Tensor]) -> torch.Tensor:
+        """
+        Backward transform from contiguous group-major tensors.
+
+        Mirror of :meth:`forward_group_major`: on CUDA with Triton, each group
+        FFT runs without ``out=``, the backward CSR fold reads directly from
+        the group spectra via per-group pointers (CUDA-graph safe), and the
+        final inverse FFT runs without ``out=``.
+
+        Parameters
+        ----------
+        groups : Sequence[torch.Tensor]
+            One tensor per plan group, each of shape ``(*batch, g.count, *g.shape)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Reconstruction of shape ``(*batch, *shape)``.
+        """
+        if len(groups) != len(self.groups):
+            msg = f"expected {len(self.groups)} groups, got {len(groups)}"
+            raise ValueError(msg)
+        first = groups[0]
+        batch = first.shape[: first.ndim - self.ndim - 1]
+        if first.numel() == 0:
+            dtype = (
+                torch.promote_types(first.dtype, torch.complex64)
+                if self.complex_output
+                else first.real.dtype
+            )
+            return torch.empty(*batch, *self.shape, dtype=dtype, device=first.device)
+        if (
+            not isinstance(self.fwd_map, CsrFold)
+            or self.bwd_map is None
+            or not triton_device(first.device)
+            or any(not _direct_ok(g) for g in groups)
+        ):
+            flat = torch.cat(
+                [g.reshape(*batch, -1) for g in groups],
+                dim=-1,
+            )
+            return self.backward_flat(flat)
+
+        meta = self._get_gm_meta()
+        dims = self._dims()
+        rows = math.prod(batch) if batch else 1
+        # Intentionally omit ``out=`` on both group FFTs and full inverse FFT
+        # to avoid spurious ``aten::mul`` kernels in PyTorch 2.x cuFFT.
+        specs = [
+            torch.fft.fftn(g.reshape(rows, g.shape[-self.ndim - 1], *g.shape[-self.ndim :]), dim=dims)  # pylint: disable=not-callable
+            for g in groups
+        ]
+        folded = self.bwd_map.apply_from_groups(
+            specs,
+            meta.bwd_col_grp,
+            meta.bwd_col_loc,
+            meta.group_lens,
+        )
+        spectrum = folded.view(rows, *self.spectrum_shape)
+        return self._inverse_full(spectrum).reshape(*batch, *self.shape)
+
+    def nest_groups(self, groups: Sequence[torch.Tensor]) -> UDCTCoefficients:
+        """Arrange group tensors into the nested ``[scale][direction][wedge]`` layout."""
+        coeffs: UDCTCoefficients = [
+            [[] for _ in range(ndir)] for ndir in self.num_directions
+        ]
+        entry = 0
+        for tensor in groups:
+            for wedge in tensor.unbind(dim=-self.ndim - 1):
+                scale_idx, dir_idx, _ = self.layout[entry]
+                coeffs[scale_idx][dir_idx].append(wedge)
+                entry += 1
+        return coeffs
+
+    def pack_groups(self, coefficients: UDCTCoefficients) -> list[torch.Tensor]:
+        """Pack nested coefficients directly into contiguous group-major tensors."""
+        groups: list[torch.Tensor] = []
+        entry = 0
+        for group in self.groups:
+            wedges: list[torch.Tensor] = []
+            for _ in range(group.count):
+                scale_idx, dir_idx, wedge_idx = self.layout[entry]
+                wedges.append(coefficients[scale_idx][dir_idx][wedge_idx])
+                entry += 1
+            if len(wedges) == 1:
+                groups.append(wedges[0].unsqueeze(-self.ndim - 1).contiguous())
+            else:
+                groups.append(torch.stack(wedges, dim=-self.ndim - 1).contiguous())
+        return groups
+
     def forward_nested(self, image: torch.Tensor) -> UDCTCoefficients:
         """
         Forward transform in the nested ``[scale][direction][wedge]`` layout.
@@ -490,16 +775,9 @@ class UDCTPlan:
         UDCTCoefficients
             Each coefficient is a view of shape ``(*batch, *wedge_shape)``.
         """
-        coeffs: UDCTCoefficients = [
-            [[] for _ in range(ndir)] for ndir in self.num_directions
-        ]
-        entry = 0
-        for tensor in self.forward_groups(image):
-            for wedge in tensor.unbind(dim=-self.ndim - 1):
-                scale_idx, dir_idx, _ = self.layout[entry]
-                coeffs[scale_idx][dir_idx].append(wedge)
-                entry += 1
-        return coeffs
+        if triton_device(image.device) and isinstance(self.fwd_map, CsrFold):
+            return self.nest_groups(self.forward_group_major(image))
+        return self.nest_groups(self.forward_groups(image))
 
     def unflatten(self, vector: torch.Tensor) -> UDCTCoefficients:
         """
