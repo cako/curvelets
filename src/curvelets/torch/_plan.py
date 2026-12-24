@@ -49,7 +49,7 @@ path traces into a single graph under ``torch.compile``.
 
 from __future__ import annotations
 
-# pylint: disable=duplicate-code
+# pylint: disable=duplicate-code,too-many-lines
 import math
 import threading
 from collections.abc import Callable, Sequence
