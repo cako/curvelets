@@ -119,3 +119,52 @@ class BackwardWithAdjoint(torch.autograd.Function):  # type: ignore[misc]  # pyl
         udct = ctx.udct  # ty: ignore[unresolved-attribute]
         grad = udct._forward_flat(grad_outputs[0])  # pylint: disable=protected-access
         return _match_input(ctx, grad), None
+
+
+class ForwardGroupsWithAdjoint(torch.autograd.Function):  # type: ignore[misc]  # pylint: disable=abstract-method
+    """Group-major forward transform; its gradient is the group-major backward."""
+
+    @staticmethod
+    def forward(  # pylint: disable=arguments-differ
+        ctx: torch.autograd.function.FunctionCtx,
+        image: torch.Tensor,
+        udct: UDCT,
+    ) -> tuple[torch.Tensor, ...]:
+        ctx.udct = udct  # ty: ignore[unresolved-attribute]
+        ctx.real_input = not image.is_complex()  # ty: ignore[unresolved-attribute]
+        return tuple(udct._get_plan().forward_group_major(image))  # pylint: disable=protected-access
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor, None]:
+        udct = ctx.udct  # ty: ignore[unresolved-attribute]
+        grad = udct._get_plan().backward_group_major(grad_outputs)  # pylint: disable=protected-access
+        return _match_input(ctx, grad), None
+
+
+class BackwardGroupsWithAdjoint(torch.autograd.Function):  # type: ignore[misc]  # pylint: disable=abstract-method
+    """Group-major backward transform; its gradient is the group-major forward."""
+
+    @staticmethod
+    def forward(  # pylint: disable=arguments-differ
+        ctx: torch.autograd.function.FunctionCtx,
+        udct: UDCT,
+        *groups: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.udct = udct  # ty: ignore[unresolved-attribute]
+        ctx.real_inputs = tuple(not g.is_complex() for g in groups)  # ty: ignore[unresolved-attribute]
+        return udct._get_plan().backward_group_major(groups)  # pylint: disable=protected-access
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor | None, ...]:
+        udct = ctx.udct  # ty: ignore[unresolved-attribute]
+        grads = udct._get_plan().forward_group_major(grad_outputs[0])  # pylint: disable=protected-access
+        real_inputs: tuple[bool, ...] = ctx.real_inputs  # ty: ignore[unresolved-attribute]
+        matched = [
+            g.real if is_real and g.is_complex() else g
+            for is_real, g in zip(real_inputs, grads, strict=True)
+        ]
+        return (None, *matched)

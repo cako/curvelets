@@ -112,6 +112,8 @@ filterwarnings = [
   "ignore::DeprecationWarning:pyparsing",
   "ignore::DeprecationWarning:pyparsing.util",
   "ignore::DeprecationWarning:pyparsing.core",
+  # PyTorch 2.9 TorchDynamo triggers this internally when tracing autograd.Function.apply.
+  "ignore:.*autograd\\.function\\.Function.*should not be instantiated:DeprecationWarning",
   # torch >= 2.15 warns on macOS CI runners whose paravirtual GPU lacks Metal 2.0
   "ignore:Skipping device Apple Paravirtual device:UserWarning",
   # Free-threaded CPython re-enables the GIL to load Triton's extension (torch
